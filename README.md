@@ -83,9 +83,9 @@ A scanning controller discovers and filters WKC devices using the following data
 ### 4.2 Manufacturer Specific Data format
 
 ```
-+--------+--------+---------+---------+--------+------+ ... +------+
-| 0x1e   | 0x3b   | Ver[0]  | Ver[1]  | Ver[2] | Ver[3] | TLV blocks ...
-+--------+--------+---------+---------+--------+--------+------+
++---------+---------+---------+---------+--------+--------+------+
+| Head[0] | Head[1] | Ver[0]  | Ver[1]  | Ver[2] | Ver[3] | TLV blocks ...
++---------+---------+---------+---------+--------+--------+------+
    head (2 bytes)      protocol version (4 bytes)
 ```
 
