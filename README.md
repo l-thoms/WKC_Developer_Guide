@@ -1,296 +1,228 @@
+<p style="text-align: center;">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./res/0.3.0_dark.svg">
+    <img src="./res/0.3.0.svg" alt="WKC Logo" width="300">
+  </picture>
+</p>
+
 [简体中文](./README_CN.md)
 
 # WKC Developer Guide
 
-This document is intended to guide the development of Kigurumi mask terminals and mobile control applications that comply with the WKC communication protocol requirements. The current protocol version is **v0.2.0.0**.
-
-> [!WARNING]
-> **Breaking change: not compatible with v0.1.x.** Protocol v0.2.0.0 is a backward-incompatible redesign of v0.1.x. This document describes v0.2.0.0 only.
+This document specifies protocol version **v0.3.0.0**, the application layer that connects a controller, typically a phone, to a Kigurumi mask terminal. It is intended to be self-contained: any platform, language or Bluetooth stack that conforms to the rules below can interoperate with any other conforming implementation.
 
 ## 1. Overview
 
-WKC Protocol is a Bluetooth Low Energy (BLE) application-layer protocol used to
-communicate between a mobile phone (the *controller*) and a smart Kigurumi
-mask (the *peripheral*). It lets the phone:
+The protocol provides the controller with four capabilities:
 
-* control the mask UI via directional / menu key codes,
-* synchronise the device's real-time clock,
-* read and modify the device's *shortcut* table (quick actions),
-* read and modify the device's *settings* table (device info + device settings).
+* transmitting key codes that operate the mask interface;
+* reading and modifying the shortcut table, which holds the quick actions of the mask;
+* reading and modifying the settings table, which holds device information and configuration;
+* displaying a short message on the mask, referred to as *chat*.
 
-For ease of use on the mobile side, the protocol does **not** use BLE native pairing. Instead, it employs a custom application-layer authentication mechanism based on RSA-2048 (RSA-OAEP with SHA-256). The authentication handshake also negotiates a session key, after which the whole command channel is encrypted with **AES-256-GCM**.
+The protocol does not use BLE pairing or bonding. Authentication is performed at the application layer, by a handshake based on RSA-2048 with OAEP-SHA256 in which the user confirms a passkey shown on the mask. The same handshake delivers the AES-256-GCM session key that protects all subsequent frames. Placing authentication at the application layer gives the phone side uniform behaviour across platforms.
 
-This specification is platform-agnostic. Any mobile operating system, technology stack, embedded platform, or Bluetooth stack that conforms to the rules described herein can communicate successfully.
+Above these mechanisms stands a single requirement: the information the mask receives must not be alterable by any party within radio range. The kiger cannot observe who is transmitting, so the mask must verify it.
 
-The mask must support the following features:
-
-* **OSD** display
-* support **BLE 5.0 extended advertising**
-
-The reference implementations are:
-
-* **Embedded:** ESP-IDF platform (`main/protocol/` in the [WKCLite](https://github.com/l-thoms/WKCLite) repository).
-* **Phone:** Android .NET MAUI app ([WKCCommunicator](https://github.com/l-thoms/WKCCommunicator) repository).
+The mask must be capable of OSD display and must support BLE 5.0 extended advertising. All other hardware characteristics are determined by the device.
 
 ## 2. Versioning
 
-| Field | Value |
-|-------|-------|
-| Protocol version | `v0.2.0.0` |
-| Protocol version bytes | `0x00 0x02 0x00 0x00` (major, minor, patch, build) |
-| Version address | Broadcast in the advertising manufacturer data (see §4.2) |
+Every implementation carries a four-byte version: major, minor, patch and build. Version v0.3.0.0 is `00 03 00 00`.
 
-The version is a 4-byte field: byte `0` = major, byte `1` = minor, byte `2` =
-patch, byte `3` = build. The *minor* byte is used for feature detection: a
-controller identifies a device conforming to this specification by `minor >= 2`.
-Devices reporting `minor <= 1` implement an earlier protocol and are not
-compatible with this document.
+The device reports its version in every advertisement (§4); the controller declares the version it is about to use inside the authentication message (§6.3). Both consist of the same four bytes in the same order.
+
+Feature detection is based on the minor byte. A controller written to this document may expect the service, characteristics and messages described here from any device whose minor byte is 3 or higher. A lower minor byte indicates an earlier layout of the protocol, which lies outside the scope of this document.
+
+Support for earlier revisions is optional. A device that does not support them advertises a minimal supported version (§4.1, block `0x05`). The controller should examine that value before connecting: if its own version is lower than the minimum, the connection cannot succeed and should not be attempted. If the block is absent, both parties communicate using the lower of the two versions; this is the value the controller declares in the authentication message.
 
 ## 3. GATT Service
 
-The device exposes a single primary BLE GATT service on the **16-bit UUID `0xA000`**
-with two characteristics.
+The entire protocol is carried by a single primary service.
 
 | Role | UUID | Operations | Purpose |
-|------|------|-----------|---------|
-| Service | `0xA000` | — | WKC Protocol service |
-| Security characteristic | `0xA001` | Read, Write, Notify | Pairing & authentication |
-| Command characteristic | `0xA002` | Read, Write, Notify | Command execution & output |
+|------|------|------------|---------|
+| Service | `d80a299e-97fe-4d47-b85d-f7cb232f57d7` | — | WKC protocol |
+| Security | `3aef5b0f-1638-471f-97f9-a898e94e8855` | Read, Write, Notify | Public key and authentication |
+| Command | `0913290d-e7ba-4830-8252-b839386261d9` | Read, Write, Indicate | Commands and their output |
+| Chat | `2b3ffd95-6555-4538-b2a1-515bf682b0ba` | Read, Write, Notify | Messages from a phone without full access |
 
-Rights enforcement:
+The following properties apply:
 
-* The **security** characteristic is always readable/writable (pairing must be
-  possible before any authorization exists).
-* The **command** characteristic is only readable/writable **after** a device has
-  been successfully authenticated. The peripheral rejects unauthorised access
-  with the BLE ATT error `Read Not Permitted` / `Write Not Permitted`.
-* The *contents* written to and read from both characteristics (other than the
-  RSA public key itself) are protected by the session encryption described in
-  §6.7.
+* The security characteristic is always readable and writable, since pairing must be possible before any authorisation exists.
+* The command characteristic responds only after the connection has authenticated. Until then, access is refused with the ATT errors `Read Not Permitted` and `Write Not Permitted`.
+* The command characteristic uses indications rather than notifications. An indication is acknowledged by the client, so the response to a write may arrive after the write call has returned.
+* The chat characteristic does not require prior authentication; each frame carries its own proof (§12).
 
-## 4. Device Discovery (Advertising)
+With the exception of the RSA public key itself, all content written to and read from these characteristics is protected by the session encryption of §6.7.
 
-The peripheral advertises using **extended advertising** and is **connectable**.
-A scanning controller discovers and filters WKC devices using the following data:
+## 4. Device Discovery
 
-* The **Appearance** AD type equals `0x3b1e` (little-endian bytes `1e 3b`). \
-   `0x3b1e` spells "WKC": `22·26² + 10·26 + 2 = 15134 = 0x3b1e`.
+The device advertises as a connectable peripheral. A WKC device is identified by the service UUID above, advertised either as Service Data with a 128-bit UUID or in the list of 128-bit service UUIDs. Both forms carry the UUID in Bluetooth wire order, that is, little endian.
 
-### 4.1 Advertising AD types
+The advertisement also carries the device name, the LE role (peripheral) and the manufacturer data described below. The advertising interval, the transmit power and whether advertising continues while connected are determined by the firmware; the only requirement is that a passive scanner can observe the device.
 
-| AD type | Value / content |
-|---------|-----------------|
-| Flags | General discoverable, BR/EDR not supported |
-| Complete Local Name | The configured device name (`device_name`) |
-| Appearance | `0x3b1e` (WKC) |
-| LE Role | Peripheral (`0x00`) |
-| Manufacturer Specific Data | See §4.2 |
-
-### 4.2 Manufacturer Specific Data format
+### 4.1 Manufacturer data
 
 ```
-+---------+---------+---------+---------+--------+--------+------+
-| Head[0] | Head[1] | Ver[0]  | Ver[1]  | Ver[2] | Ver[3] | TLV blocks ...
-+---------+---------+---------+---------+--------+--------+------+
-   head (2 bytes)      protocol version (4 bytes)
++---------+---------+--------+--------+--------+--------+-----------+
+| head[0] | head[1] | ver[0] | ver[1] | ver[2] | ver[3] | TLV ...   |
++---------+---------+--------+--------+--------+--------+-----------+
+  2 bytes                    4 bytes
 ```
 
-* `head`: No fixed requirements. Developers can use it to label their own solutions.
-* `Ver[0..3]`: protocol version, e.g. `00 02 00 00`.
+The two header bytes have no fixed meaning and may be used to identify a vendor's product; the reference device transmits `1e 3b`. The four following bytes carry the version described in §2.
 
-Following the 6 header bytes is a sequence of TLV (type-length-value) blocks.
-Each block is:
+The remainder is a sequence of TLV blocks:
 
 ```
-+-------------+----------+------------------+
-| length (1B) | type (1B)| data (length-1 B)|
-+-------------+----------+------------------+
++-------------+-----------+-------------------+
+| length (1B) | type (1B) | data (length-1 B) |
++-------------+-----------+-------------------+
 ```
 
-Where `length` = `1 + byte-length(data)`, and `type` selects the field:
+`length` includes the type byte, hence `length = 1 + len(data)`. A block with `length == 1` carries no data and indicates that the field is empty. A zero length byte marks the end of the block list; the remaining bytes are padding and are ignored.
 
-| Type | Field | Meaning |
-|------|-------|---------|
-| `0x00` | Owner | The device owner's name |
-| `0x01` | Character | The character name |
-| `0x02` | Manufacturer | The manufacturer name |
-| `0x03` | Device model | The device model string |
+| Type | Field | Format |
+|------|-------|--------|
+| `0x00` | Owner | UTF-8 string |
+| `0x01` | Character | UTF-8 string |
+| `0x02` | Manufacturer | UTF-8 string |
+| `0x03` | Model | UTF-8 string |
+| `0x04` | Personal signature | UTF-8 string |
+| `0x05` | Minimal supported version | 4 bytes, same layout as the version field |
+| `0x06` | Background colour | 3 bytes: R, G, B |
+| `0x07` | Background image URL | UTF-8 string |
+| `0x08` | Chat status | 1 byte: `0` disabled, `1` limited, `2` open |
+| `0xff` | Manufacturer specific | Free form |
 
-All string data is UTF-8 encoded.
+An empty string is transmitted as a block with `length == 1`, which informs the controller that the field has been cleared; any cached value should then be discarded. A field absent from the advertisement has not been modified, and its cached value may be retained.
+
+### 4.2 Splitting the data across advertising sets
+
+A single advertising set rarely accommodates a fully populated manufacturer data block, so a device may distribute it across several sets or several Manufacturer Specific Data fields. Both arrangements are read in the same manner:
+
+* the first block of the connectable advertising set carries full six header bytes, that is, the header and the version;
+* each subsequent block repeats only the two header bytes, and the remainder continues the TLV stream from where the previous block ended;
+* a block carries at most 126 bytes of payload, so a TLV may be divided between two blocks.
+
+Consequently, the controller concatenates the payloads of all Manufacturer Specific Data fields of the device in the order received, removes six bytes from the first and two from each of the others, and parses the result as a single continuous TLV stream. Parsing block by block is not valid.
+
+The reference device uses two advertising sets: a connectable one carrying the first section, from owner to chat status, and a non-connectable one carrying the remainder, namely the personal signature and the background image URL. Both start and stop together.
 
 ## 5. Connecting
 
-1. The controller connects to the peripheral's BLE address.
-2. It’s recommended to request the **MTU** to **`240`**.
-3. The controller locates the GATT service `0xA000` and the two characteristics.
+1. Connect to the device address.
+2. If the platform permits, request an MTU of 240 or greater.
+3. Discover the service and its characteristics.
 
-## 6. Pairing & Security
+The MTU request is a convenience rather than a requirement. At 240, one chunk of table output (§9) or a single indication fits within one ATT packet, which reduces the number of round trips; smaller values remain functional.
 
-Pairing intentionally does **not** use the BLE native pairing/bonding flow.
-Instead it uses a custom, application-layer challenge/response so that the phone
-experience is simple and uniform across platforms. The same handshake that
-authenticates the controller also establishes the session key used to encrypt
-the command channel.
+Two messages exceed a single ATT write payload: the authentication message, a fixed 256-byte RSA ciphertext, and every chat frame. Below an MTU of 259 they no longer fit within one write and must use the prepared write procedure. A device must support this procedure, and the controller should use write-with-response for both.
+
+## 6. Pairing and Security
+
+Pairing deliberately avoids BLE bonding, so that the experience is uniform on every phone. The handshake that authenticates the controller also delivers the key for the command channel.
+
+The provisions of this chapter serve one objective: the safety of the kiger. A command is executed only when it originates from the holder of a key, and a frame modified in transit fails its authentication tag before it can take effect.
 
 ### 6.1 Keys
 
-* On startup the peripheral generates an **RSA-2048** key pair.
-* The public key is exported and exposed via a **Read** on the security
-  characteristic (`0xA001`).
-* The private key never leaves the device.
-* Pairing encryption/hash scheme: **RSA / OAEP / SHA-256** (`RSA-OAEP` with `SHA-256`).
-* The controller generates a random **32-byte AES-256** session key during each
-  handshake and delivers it to the peripheral inside the encrypted verify
-  message. From that point the command channel is encrypted with
-  **AES-GCM** (see §6.7).
+The device generates an RSA-2048 key pair at start-up and exports the public key on the security characteristic. The private key never leaves the device. The scheme is RSA-OAEP with SHA-256, using MGF1-SHA256 and an empty label.
+
+The public key is a DER-encoded PKCS#1 `RSAPublicKey`, the form exported by PSA Crypto and accepted by .NET `ImportRSAPublicKey`. It measures approximately 270 bytes, which exceeds one ATT read payload, so the controller must use a long read.
+
+The controller also generates a fresh 32-byte AES-256 key for each handshake and delivers it within the encrypted message. That key protects the command channel thereafter.
 
 ### 6.2 Passkey
 
-* Each time a BLE connection is established, the peripheral generates a random
-  6-digit **passkey** (`000000` … `999999`).
-* The peripheral displays this passkey on its own screen (e.g. a toast), so the
-  user can read it and type it into the phone.
-* The passkey is regenerated on every new connection.
+Each connection is assigned a new six-digit passkey in the range 000000 to 999999, generated by the device and displayed on its own screen. The user reads it and enters it into the phone.
 
-### 6.3 Pairing flow (first-time connection)
+### 6.3 First pairing
 
 ```
-Controller                                  Peripheral
-   | 1. connect                                  |
-   |-------------------------------------------->|
-   | 2. Read security char (0xA001)              |
-   |<------------------------------------------->|  returns RSA public key
-   | 3. user enters the 6-digit passkey          |
-   |    (shown on the peripheral's screen)       |
-   | 4. build verify message (see below)         |
-   | 5. encrypt with RSA-OAEP-SHA256             |
-   | 6. Write result to security char            |
-   |-------------------------------------------->|
-   |                                             |  decrypt
-   |                                             |  compare passkey hash
-   |                                             |  store the 16-byte key
-   |                                             |  import the 32-byte AES key
-   | 7. notify outcome (0x00/0x01/0x02)          |
-   |<--------------------------------------------|
-   | 8. connection is now authorized             |
+0x00  SHA256(SHA256(pub) || SHA256(passkey))  trust key  AES key  timestamp  version
+ 1B                  32B                          16B       32B       8B        4B
 ```
 
-Step-by-step:
+93 bytes in total.
 
-1. The controller **Reads** the security characteristic to obtain the peripheral's
-   RSA public key.
-2. The user reads the 6-digit passkey shown on the peripheral and enters it.
-3. The controller generates a 16-byte *trust key* and a 32-byte *AES session key*,
-   then builds the verify message:
+* `0x00` denotes a first pairing.
+* `hash` is `SHA256(SHA256(public key) || SHA256(passkey))`, the passkey being encoded as a 32-bit little-endian integer.
+* The trust key consists of 16 random bytes chosen by the controller and becomes the key stored by the phone for this device.
+* The AES key is the 32-byte session key.
+* The timestamp is the controller's time in microseconds since 1970-01-01, encoded as a little-endian `uint64`.
+* The version consists of the four bytes defined in §2.
 
-   ```
-   +--------+---------------------+------------------+------------------+---------------------+
-   | 0x00   | hash (32 bytes)     | trust key (16 B) | AES key (32 B)   | timestamp (8 B)     |
-   +--------+---------------------+------------------+------------------+---------------------+
-   ```
-   * `0x00`: marker for "new pairing".
-   * `hash`: `SHA256( SHA256(public_key) ‖ SHA256(passkey) )`, where `passkey` is
-     the 6-digit value encoded as a little-endian 32-bit integer (4 bytes).
-   * `trust key`: 16 random bytes. The controller stores this as the device key.
-   * `AES key`: 32 random bytes, to be used as the AES-256-GCM session key.
-   * `timestamp`: current time in microseconds since `1970-01-01`, little-endian
-     `uint64`.
-4. The controller encrypts the message with **RSA-OAEP-SHA256** using the public
-   key and **Writes** the ciphertext to the security characteristic.
-5. The peripheral decrypts, checks the marker, and:
-   * if the `hash` matches its own computation → stores the trust key in its
-     trusted-key list, imports the AES session key, and responds **success**;
-   * otherwise → responds **failed**.
+The message is encrypted with RSA-OAEP-SHA256 and written to the security characteristic. The device decrypts it and recomputes the hash. On a match it stores the trust key, imports the AES key and responds with success (§6.5); otherwise it responds with failure.
 
-### 6.4 Re-authentication flow (previously paired device)
+The timestamp additionally sets the device clock, which is why no separate time synchronisation step exists.
 
-A device that was already paired carries a previously agreed 16-byte trust key.
-Instead of re-entering a passkey, the controller builds a shorter message (the
-trust key itself is **not** transmitted, only its hash):
+### 6.4 Re-authentication
+
+A device that has been paired holds a trust key, so the passkey is not required again. The message is shorter: the trust key itself is not transmitted, only its hash.
 
 ```
-+--------+---------------------+------------------+---------------------+
-| 0x01   | hash (32 bytes)     | AES key (32 B)   | timestamp (8 B)     |
-+--------+---------------------+------------------+---------------------+
+0x01  SHA256(SHA256(pub) || SHA256(trust))  AES key  timestamp  version
+ 1B                 32B                       32B       8B        4B
 ```
 
-* `0x01`: marker for "re-authenticate".
-* `hash`: `SHA256( SHA256(public_key) ‖ SHA256(trust_key) )`.
-* `AES key`: a freshly generated 32-byte AES-256-GCM session key.
-* `timestamp`: current time in microseconds since `1970-01-01`, little-endian `uint64`.
+73 bytes in total, with the same field rules. The device recomputes the hash for each trust key it has stored and accepts the message when one matches.
 
-The peripheral recomputes the hash for each of its stored trusted keys and
-accepts when one matches. This produces a seamless reconnection without asking
-the user for a passkey.
+### 6.5 Authentication result
 
-### 6.5 Authentication outcome notification
+Success is answered with one encrypted frame (§6.7) whose plaintext is:
 
-The peripheral notifies the security characteristic with a single status byte:
+```
+0x00  SHA256(SHA256(AES key) || SHA256(trust key))
+ 1B                  32B
+```
+
+This allows the controller to confirm that the device holds the same two keys, rather than assuming that the write succeeded.
+
+Failure is not a frame. It consists of a single plain byte:
 
 | Value | Meaning |
 |-------|---------|
-| `0x00` | Success |
-| `0x01` | Failed (passkey / key mismatch, or parse error) |
-| `0x02` | Connection occupied (another device is already authorised) |
+| `0x01` | Failed — passkey or key mismatch, malformed message, unsupported version |
+| `0x02` | Occupied — another connection is already authorised |
 
-> Only **one** device may be authorised at a time. If the peripheral is already
-> authorised to a different device, a new authentication attempt is rejected with
-> `0x02`.
+The controller should treat an undecryptable response and a single-byte response as failure. Only one connection may hold full access at any time; a second attempt is refused with `0x02` and the link is terminated. A connection already serving as a chat session cannot authenticate for full access either; a new connection is required.
 
-This status byte is wrapped in the AES-GCM session frame (see §6.7). Because the
-session key is only established when authentication succeeds, a controller should
-treat an undecryptable — or absent — notification as authentication failure.
+### 6.6 Trust keys
 
-### 6.6 Trusted-key storage
+The number of trust keys retained by a device is determined by the firmware. More recent keys take precedence, the oldest are discarded first, and the list persists across reboots. After successful authentication the connection is the authorised one and the command characteristic becomes usable. On disconnection the authorisation and the session key are discarded, and the device returns to advertising.
 
-There is no strict limit on the number of trust keys stored on the peripheral —
-the actual cap is up to the firmware developer's implementation. When a new key
-is added, the list is shifted (newest first) and the oldest key is evicted. Keys
-are persisted across reboots.
+### 6.7 Session encryption
 
-After a successful authentication the established connection is considered the
-authorised connection, and the command characteristic becomes accessible.
-On disconnect, authorisation is released, the session AES key is discarded, and
-the peripheral returns to the advertising / pairing state.
-
-### 6.7 Session encryption (AES-GCM)
-
-Once a session key is established, every frame exchanged on the command
-characteristic — commands (write), command output (read) and notifications — is
-wrapped as follows (`‖` denotes concatenation):
+Every frame on the command characteristic is wrapped as follows, including commands, responses, command output and notifications. `||` denotes concatenation.
 
 ```
 +----------+---------------------------+-----------+
 | IV       | ciphertext                | tag       |
-| 12 bytes | (same length as plaintext)| 16 bytes  |
+| 12 bytes | same length as plaintext  | 16 bytes  |
 +----------+---------------------------+-----------+
-plaintext = payload ‖ timestamp
+plaintext = payload || timestamp
 ```
 
-* Cipher: **AES-256-GCM**, no additional authenticated data (AAD).
-* `IV`: 12-byte nonce, generated randomly by the sender and prepended to the frame.
-* `tag`: 16-byte authentication tag produced by GCM.
-* `timestamp`: 8-byte little-endian integer, the sender's time in microseconds
-  since `1970-01-01`.
+* AES-256-GCM without additional authenticated data.
+* The IV is random per frame and is prepended to the frame.
+* The timestamp is an 8-byte little-endian integer in microseconds since 1970-01-01.
 
-Frames carry the timestamp for **anti-replay protection**: the receiver keeps the
-timestamp of the last accepted frame and drops any frame whose timestamp is not
-strictly greater. The full frame size is `12 + len(payload) + 8 + 16 = len(payload) + 36` bytes.
+The timestamp prevents replay: the receiver retains the highest value it has accepted and discards any frame that is not strictly newer. A frame occupies `len(payload) + 36` bytes.
+
+These counters are valid for the lifetime of the key pair to which they belong. For as long as a device serves the same public key, they must not be reset, neither on disconnection nor on restart, and a timestamp lower than the highest accepted value is rejected even if it arrives days later. Generating a new key pair is the only circumstance that justifies a reset: the authentication timestamp may then restart from zero, because messages encrypted for the old key cannot be replayed against the new one. A controller whose clock has fallen behind the last accepted value must await a key rotation by the device.
 
 ## 7. Command Protocol
 
-After authentication, the controller drives the device by **Writing** commands to
-the command characteristic (`0xA002`). Each command is carried inside the
-AES-GCM frame described in §6.7.
+After authentication the controller writes commands to the command characteristic, one frame each (§6.7).
 
 ### 7.1 Command frame
 
-The plaintext command frame carried inside the encryption envelope is:
-
 ```
-+-----------+------------------+
-| cmd byte  | payload (0..N)   |
-+-----------+------------------+
++----------+------------------+
+| command  | payload (0..N)   |
++----------+------------------+
 ```
 
 ### 7.2 Commands
@@ -298,89 +230,66 @@ The plaintext command frame carried inside the encryption envelope is:
 | Value | Name | Payload |
 |-------|------|---------|
 | `0x00` | NONE | — |
-| `0x01` | KEY_CODE | `[keycode]` (see §10) |
-| `0x02` | TIME_SYNC | *(deprecated)* `[year-2000] [month] [day] [hour] [min] [sec]` |
-| `0x03` | READ_SHORTCUT_TABLE | — |
-| `0x04` | READ_SHORTCUT_ITEM | item `name` (UTF-8) |
-| `0x05` | WRITE_SHORTCUT | JSON object (see §8) |
-| `0x06` | READ_SETTINGS_TABLE | — |
-| `0x07` | READ_SETTINGS_ITEM | item `name` (UTF-8) |
-| `0x08` | WRITE_SETTINGS | JSON object (see §8) |
+| `0x01` | KEY_CODE | one key code (§10) |
+| `0x02` | TIME_SYNC | *deprecated* |
+| `0x03` | READ_SHORTCUT_TABLE | optional group name |
+| `0x04` | READ_SHORTCUT_ITEM | item `name` |
+| `0x05` | WRITE_SHORTCUT | JSON object (§8.4) |
+| `0x06` | READ_SETTINGS_TABLE | optional group name |
+| `0x07` | READ_SETTINGS_ITEM | item `name` |
+| `0x08` | WRITE_SETTINGS | JSON object (§8.4) |
 
 ### 7.3 Immediate result
 
-For most commands the peripheral immediately notifies the command characteristic
-with a **single status byte** (see §7.5). For *read* commands this byte only
-indicates whether a payload was prepared; the payload itself is fetched via a
-subsequent **Read** (see §9). The status byte is AES-GCM encrypted.
+Every command is answered with exactly one frame containing a single status byte. For read commands that byte indicates only whether a payload has been prepared; the payload itself is retrieved by a separate read (§9). The status is encrypted in the same manner as any other frame.
 
-### 7.4 Command description
+### 7.4 Command details
 
-**KEY_CODE (`0x01`)**
-Sends a single key code to the mask UI. Payload: one byte key code,
-see §10.
+**KEY_CODE** transmits one key code to the mask interface.
 
-**TIME_SYNC (`0x02`) — deprecated**
-Setting the clock is now performed by the pairing handshake using the timestamp
-field of the verify message (see §6.3 / §6.4). The peripheral still accepts this
-command, but controllers should not rely on it. Its payload is six binary-integer bytes:
+**TIME_SYNC** is deprecated. The clock is set by the timestamp of the authentication message, so there is no need to transmit it.
 
-| Offset | Field | Range |
-|--------|-------|-------|
-| 0 | year − 2000 | e.g. `26` = 2026 |
-| 1 | month | 1–12 |
-| 2 | day | 1–31 |
-| 3 | hour | 0–23 |
-| 4 | minute | 0–59 |
-| 5 | second | 0–59 |
+**READ_SHORTCUT_TABLE** prepares the complete shortcut table, or a single group when a UTF-8 group name follows the command byte. An unknown name is answered with `0x01`.
 
-A payload shorter than 6 bytes is rejected with `0x01`.
+**READ_SHORTCUT_ITEM** prepares the value of one item, identified by its UTF-8 name.
 
-**READ_SHORTCUT_TABLE (`0x03`)**
-Prepares the full shortcut table (JSON, see §8). The controller then Reads the
-output (see §9).
+**WRITE_SHORTCUT** applies one or more shortcut values.
 
-**WRITE_SHORTCUT (`0x05`)**
-Applies one or more shortcut values. Payload is a JSON object of
-`{ "name": value }` pairs, e.g. `{"eye":2}`. See §8.4.
+**READ_SETTINGS_TABLE** prepares the complete settings table, or a single group when a name follows.
 
-**READ_SETTINGS_TABLE (`0x06`)**
-Prepares the full settings table (JSON). The controller then Reads the output.
+**READ_SETTINGS_ITEM** prepares one settings value.
 
-**READ_SETTINGS_ITEM (`0x07`)**
-Prepares a single item's value-only JSON. Payload is the item `name`.
+**WRITE_SETTINGS** applies one or more settings values.
 
-**WRITE_SETTINGS (`0x08`)**
-Applies one or more settings values. Payload is a JSON object, e.g.
-`{"device_name":"WKC"}`.
-
-### 7.5 Immediate result values
+### 7.5 Result values
 
 | Value | Meaning |
 |-------|---------|
-| `0x00` | Success (for read commands: payload prepared) |
-| `0x01` | Failed (e.g. unknown item, invalid JSON) |
+| `0x00` | Success; for a read command, the payload is ready |
+| `0x01` | Failure — unknown item or group, malformed JSON, unsupported command |
 
-## 8. Table & JSON Schema
+`0x02` is an authentication result only and does not appear here.
 
-Shortcut and settings data are exchanged as JSON. The complete table is an array
-of *groups*; each group has a `name`, a `display_name` and an array of `items`
-with a `name`, a `display_name` and a typed `value`.
+A write may carry several keys, but the command must still fit within one write; otherwise it is divided into several.
 
-### 8.1 Table item types
+## 8. Tables and JSON
 
-| `type` string | Meaning |
-|---------------|---------|
-| `action` | A button / action; `options` lists the available actions |
-| `switch` | A boolean toggle |
-| `integer` | An integer value in `[min, max]` |
-| `decimal` | A real value in `[min, max]` |
-| `picker` | A selectable value; `options` lists the choices, `value` is the index |
-| `string` | A UTF-8 string, max `length` bytes |
+Shortcut and settings data are exchanged as JSON documents. A table is an array of groups, a group has a `name`, a `display_name` and `items`, and an item has a `name`, a `display_name`, a `type` and a value.
 
-### 8.2 Full table (READ_*_TABLE)
+The set of items is determined by the firmware. This document defines the structure and the value encoding, not the item list; the examples below correspond to the reference device.
 
-The shortcut table is a single group named `shortcuts`:
+### 8.1 Item types
+
+| `type` | Meaning |
+|--------|---------|
+| `action` | a button; `options` holds the labels of its actions |
+| `switch` | boolean |
+| `integer` | integer within `[min, max]` |
+| `decimal` | real number within `[min, max]` |
+| `picker` | one of `options`; `value` is the index |
+| `string` | UTF-8 text of at most `length` bytes |
+
+### 8.2 Full table
 
 ```json
 [
@@ -389,98 +298,63 @@ The shortcut table is a single group named `shortcuts`:
     "display_name": "Shortcuts",
     "items": [
       { "name": "camera", "display_name": "Camera", "type": "action", "options": ["Open"] },
-      { "name": "files",  "display_name": "Files",  "type": "action", "options": ["Open"] },
-      { "name": "eye", "display_name": "Eye", "type": "integer", "min": 0, "max": 3, "value": 1 },
-      { "name": "fan", "display_name": "Fan", "type": "integer", "min": 0, "max": 3, "value": 0 },
-      { "name": "lock", "display_name": "Lock", "type": "picker", "options": ["Unlock", "Lock"], "value": 0 }
+      { "name": "eye",    "display_name": "Eye",    "type": "integer", "min": 0, "max": 3, "value": 1 },
+      { "name": "lock",   "display_name": "Lock",   "type": "picker", "options": ["Unlock", "Lock"], "value": 0 }
     ]
-  }
-]
-```
-
-The settings table contains three groups: `device_info`, `display_settings` and
-`misc_settings`.
-
-```json
-[
+  },
   {
     "name": "device_info",
     "display_name": "Device info",
     "items": [
       { "name": "device_name", "display_name": "Device name", "type": "string", "length": 30, "value": "WKC Lite" },
-      { "name": "owner",       "display_name": "Owner",       "type": "string", "length": 30, "value": "" },
-      { "name": "character",   "display_name": "Character",   "type": "string", "length": 30, "value": "" },
-      { "name": "manufacturer","display_name": "Manufacturer","type": "string", "length": 30, "value": "" }
-    ]
-  },
-  {
-    "name": "display_settings",
-    "display_name": "Display settings",
-    "items": [
-      { "name": "screen_orientation", "display_name": "Screen orientation", "type": "picker", "options": ["Horizontal", "Vertical", "Vertical tiled"], "value": 0 },
-      { "name": "output_mode",        "display_name": "Output mode",        "type": "picker", "options": ["Rising edge", "Falling edge", "Debug"], "value": 0 },
-      { "name": "capture_card_output","display_name": "Capture output",     "type": "picker", "options": ["Screen 1", "Screen 2"], "value": 0 },
-      { "name": "capture_with_osd",   "display_name": "Capture with OSD",   "type": "switch", "value": false }
-    ]
-  },
-  {
-    "name": "misc_settings",
-    "display_name": "Misc settings",
-    "items": [
-      { "name": "power_save", "display_name": "Power save", "type": "picker", "options": ["Never", "1 min", "5 min", "10 min"], "value": 0 },
-      { "name": "keep_advertise", "display_name": "Keep advertising", "type": "switch", "value": false },
-      { "name": "remember_peripherals", "display_name": "Remember peripherals", "type": "switch", "value": false },
-      { "name": "homepage_status_bar_position", "display_name": "Home status bar position", "type": "picker", "options": ["Top", "Bottom"], "value": 0 }
+      { "name": "owner",       "display_name": "Owner",       "type": "string", "length": 30, "value": "" }
     ]
   }
 ]
 ```
 
-Field reference:
-
 | Field | Type | Present for | Meaning |
 |-------|------|-------------|---------|
-| `name` | string | all | Machine identifier (used in writes / item reads) |
-| `display_name` | string | table output | Human-readable label (groups and items) |
-| `type` | string | table output | `action` / `switch` / `integer` / `decimal` / `picker` / `string` |
-| `options` | string[] | `action`, `picker` | Available choices |
-| `min` | number | `integer`, `decimal` | Lower bound |
-| `max` | number | `integer`, `decimal` | Upper bound |
-| `value` | see type | all | Current value (see §8.3 / §8.5) |
-| `length` | number | `string` | Max byte length |
+| `name` | string | everything | machine identifier, used in writes and item reads |
+| `display_name` | string | table output | label shown to the user |
+| `type` | string | table output | see §8.1 |
+| `options` | string[] | `action`, `picker` | the available choices |
+| `min`, `max` | number | `integer`, `decimal` | bounds |
+| `value` | by type | all but `action` | current value |
+| `length` | number | `string` | maximum byte length |
 
-### 8.3 Value-only output (READ_*_ITEM)
+An `action` carries no value when it is read. It represents a button, and the labels in `options` are sufficient for the controller to render it. The value appears only in the reverse direction, when the controller writes the index of the option that was selected (§8.4).
 
-Reading a single item returns a reduced object containing `name` and `value`
-(plus `options` for `action`):
+### 8.3 Single item
+
+Reading a single item returns its name and its value. An `action` has no value and returns its option labels instead:
 
 ```json
 { "name": "eye", "value": 2 }
+{ "name": "camera", "options": ["Open"] }
 ```
 
-### 8.4 Write payload (WRITE_SHORTCUT / WRITE_SETTINGS)
+`display_name` is not repeated, so a controller displaying a single value should obtain the label from the table it has already loaded.
 
-A write is a JSON object mapping item `name` to its new value:
+### 8.4 Writes
+
+A write is an object mapping item names to new values:
 
 ```json
 { "eye": 2 }
 { "device_name": "WKC Lite" }
 { "capture_with_osd": true }
 { "output_mode": 1 }
+{ "camera": 0 }
 ```
 
-Multiple keys may be combined in one object. `value` encoding follows the item
-type: `boolean` for `switch`, `number` for `integer`/`decimal`/`picker` (index),
-`string` for `string`.
+Several keys may be combined. The encoding follows the item type: boolean for `switch`, number for `integer`, `decimal` and `picker` (the index), string for `string`, and for `action` the index of the selected option, which is the only circumstance in which an action carries a value. A write containing an unknown name applies the entries it can and is answered with `0x01`.
 
 ## 9. Reading Command Output
 
-Because some phone platforms (e.g. Android) do not support BLE long reads
-reliably, command output is **chunked**. After a *read* command the controller
-performs one or more **Read**s of the command characteristic until the final
-chunk is reached.
+Certain platforms cannot perform long reads reliably, so command output is divided into chunks. After a read command, the command characteristic is read repeatedly until the final chunk arrives.
 
-Each Read returns one chunk, whose decrypted plaintext is:
+Each chunk decrypts to:
 
 ```
 +--------+------------------+
@@ -488,16 +362,13 @@ Each Read returns one chunk, whose decrypted plaintext is:
 +--------+------------------+
 ```
 
-* `flag == 0x00` → last chunk.
-* `flag == 0x01` → more chunks follow; perform another Read.
+`flag == 0x00` marks the final chunk and `0x01` indicates that another read follows. The payloads are concatenated, omitting each flag byte, to obtain the UTF-8 JSON document. Each chunk is an independent frame and therefore carries its own timestamp.
 
-Each chunk is carried in its own AES-GCM frame (see §6.7). The controller
-decrypts each frame, then concatenates the payload bytes of all chunks
-(skipping each chunk's flag byte) to obtain the full UTF-8 JSON document.
+The device divides the output so that one chunk fits within one read response. The reference device uses 200 bytes of payload, which is the capacity left by an MTU of 240 after the flag, the timestamp and the GCM overhead are deducted. A controller that requires only a single value may read one item or one group instead of the complete document.
 
 ## 10. Key Codes
 
-The `KEY_CODE` command payload is a single byte:
+The payload of KEY_CODE is one byte:
 
 | Code | Key |
 |------|-----|
@@ -511,69 +382,124 @@ The `KEY_CODE` command payload is a single byte:
 
 ## 11. Notifications
 
-### 11.1 Security characteristic
+When a value that the controller may be displaying changes on the device, whether because a control on the mask was operated or because the value was written through another path, the device indicates the change on the command characteristic. Two forms exist.
 
-The peripheral notifies a single byte indicating the authentication outcome
-(see §6.5): `0x00` success, `0x01` failed, `0x02` connection occupied.
-This notification is AES-GCM encrypted with the session key.
-
-### 11.2 Command characteristic — update required
-
-When a value that the controller may be displaying changes on the device (e.g.
-the user changed a setting directly on the mask), the peripheral notifies
-the command characteristic with:
+### 11.1 One item changed
 
 ```
-+--------+------------------+
-| 0x10   | item name (UTF-8)|
-+--------+------------------+
+0x10  category  item name (UTF-8)
 ```
 
-The controller should refresh the item whose `name` is carried in the payload.
-`0x10` is the *update-required* marker (distinct from the result values in §7.5).
-The notification is AES-GCM encrypted.
+The controller reads that item again (§8.3) and refreshes its display.
 
-## 12. Implementation Notes
+### 11.2 A group or a table changed
 
-### 12.1 Reference: embedded (ESP32-S3)
+```
+0x11  category  group name (UTF-8)
+```
 
-Location: `main/protocol/` in the WKCLite repository.
+An empty group name indicates that the entire table has changed and should be reloaded.
 
-* Advertising & GATT: NimBLE (host stack) with extended advertising.
-* Security: PSA Crypto, RSA-2048, `RSA-OAEP` with `SHA-256`, plus
-  AES-256-GCM session encryption.
-* Advertising interval: 480–520 ms; connectable.
-* The peripheral keeps advertising while connected when the `keep_advertise`
-  setting is enabled.
+`category` is `0` for the shortcut table and `1` for the settings table. Both notifications are encrypted in the same manner as any other frame, and `0x10` and `0x11` are distinct from the command results of §7.5.
 
-### 12.2 Reference: phone (Android .NET MAUI)
+A notification is an indication rather than a synchronisation mechanism. A controller may miss one while disconnected, and should therefore refresh its display when it connects.
 
-Location: `WkcCommunicator` repository; BLE via `Plugin.BLE`.
+## 12. Chat
 
-* Requests MTU 240 on connect.
-* Filters scanned devices by Appearance `0x3b1e` and parses the manufacturer data
-  for version, owner, character, manufacturer and model.
-* Pairing: `RSA.Create()` + `ImportRSAPublicKey` + `Encrypt(..., OaepSHA256)`.
-* Session encryption: `System.Security.Cryptography.AesGcm` with a 12-byte nonce.
-* Requests/RSA helpers are serialised through a request queue to avoid concurrent
-  characteristic access.
+Chat allows a phone that does not hold full access to display a short message on the mask. Its primary purpose is remote communication between the support crew or one kiger and the another kiger: a cue, a reminder or a word of encouragement, without assuming control of the mask. It is a separate channel with its own key, so the mask need not relinquish control access in order to display a message.
 
-### 12.3 Platform independence
+### 12.1 Availability
 
-Any controller that implements the following is a valid WKC controller:
+The device announces its chat status in the advertisement (block `0x08`) and, where it exposes one, in its settings.
 
-* BLE client capable of service `0xA000` discovery;
-* RSA-OAEP-SHA256 encryption of the verify message, including session key
-  negotiation;
-* AES-256-GCM encryption/decryption of the command channel;
-* reading/writing/notifying the two characteristics per this document.
+| Status | Meaning |
+|--------|---------|
+| `0` Disabled | chat is off; every frame is rejected |
+| `1` Limited | only a sender that proves a key is accepted |
+| `2` Open | a plain message is accepted from anyone |
 
-Any peripheral that implements the following is a valid WKC peripheral:
+With status `2` no key is required, which also means that the sender is not verified. A controller holding full access should nevertheless use the limited path in this situation, so that the message is authenticated and treated by the device in the same manner as any other chat message.
 
-* BLE server exposing service `0xA000` with the two characteristics;
-* advertising Appearance `0x3b1e` and the manufacturer data block;
-* RSA-2048 private key + passkey verification + trusted-key storage;
-* AES-256-GCM session encryption;
-* command handling and table output per this document.
+### 12.2 Channel and keys
+
+The chat characteristic is accessible without authentication. Reading it returns the RSA public key, silently: no passkey is generated, since this is not a control session. Writing it accepts exactly one RSA-encrypted frame, and the response is delivered as a notification on the same characteristic.
+
+Each frame begins with a type byte and ends with the controller's version and timestamp; the entire frame is encrypted as a single RSA-OAEP-SHA256 block. RSA-2048 leaves 190 bytes of plaintext, which bounds the size of a frame.
+
+Chat maintains its own timestamp, independent of the command channel: the device retains the last accepted value and rejects any frame that is not newer.
+
+### 12.3 Open access
+
+```
+0x00  message (UTF-8)  version  timestamp
+```
+
+`1 + message + 12` bytes, so a message may be up to 177 bytes.
+
+Once the message has been displayed, the device answers with a plain `0x00`. The mask labels the message with the GAP name of the phone, read from characteristic `0x2A00`; a phone that requires a readable label should set one.
+
+### 12.4 Applying for a chat key
+
+A chat key is a 16-byte secret that allows a phone to reach a device in limited mode without holding control access. It is requested once per phone:
+
+```
+0x01  SHA256(SHA256(pub) || SHA256(chat code))  chat key  version  timestamp
+```
+
+`1 + 32 + 16 + 12` bytes, 61 in total.
+
+The chat code is a six-digit code generated by the device. It differs from the pairing passkey and is not time-critical. The manner in which the device communicates it to the user is determined by the firmware: it may be displayed on the mask, or offered in the settings table to a controller that already holds access.
+
+The device stores the key, answers `0x00` and closes the link. The request must originate from a connection that is neither the authorised connection nor already registered for chat, and it can be made only once per connection; a new key requires a new connection.
+
+### 12.5 Limited access
+
+A message in limited mode requires two frames. The first proves that the sender holds a key and proposes a session key:
+
+```
+0x02  SHA256(SHA256(pub) || SHA256(key))  AES key (32)  version  timestamp
+```
+
+`1 + 32 + 32 + 12` bytes, 77 in total.
+
+The device accepts either the chat key or a full-access trust key and answers with an encrypted frame whose plaintext is:
+
+```
+0x00  SHA256(SHA256(AES key) || SHA256(key))
+```
+
+On the wire that response occupies 61 bytes — the IV, 33 bytes of ciphertext and a tag — which allows the controller to verify that the device derived the same session key.
+
+The message follows:
+
+```
+0x03  IV (12)  AES-GCM(message)  tag (16)  version  timestamp
+```
+
+`1 + 12 + message + 16 + 12` bytes, so a message may be up to 149 bytes. The answer is a plain `0x00`.
+
+A controller already connected with full access omits the first frame: the session key of §6.7 is the key the device holds for that connection, so `0x03` may be sent directly.
+
+### 12.6 Answers and lifecycle
+
+A rejected frame is answered with a plain `0x01` and the link is terminated. `0x00` indicates that the message has been displayed.
+
+The device closes the link after answering a chat message, so for a chat-only sender one message corresponds to one connection. A full-access connection remains established and is terminated only when the device rejects a frame.
+
+## 13. Reference Implementations
+
+Both reference implementations are open source and conform to this document; neither is mandatory.
+
+* **Device** — WKCLite on an ESP32-S3 with ESP-IDF, using NimBLE for GATT and extended advertising and PSA Crypto for RSA and AES. The protocol resides in `main/protocol/`.
+* **Controller** — WkcCommunicator, a .NET MAUI application for Android using `Plugin.BLE` and `System.Security.Cryptography`. The protocol code resides in `Utils/`.
+
+Neither choice affects interoperability. A device must advertise the service, implement the messages above and keep its private key confidential; a controller must implement the corresponding side of the same exchange.
 
 ---
+
+<p style="text-align: center;">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./res/WKC_dark.svg">
+    <img src="./res/WKC.svg" alt="WKC Logo" width="300">
+  </picture>
+</p>
